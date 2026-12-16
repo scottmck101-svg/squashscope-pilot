@@ -1,0 +1,119 @@
+name: Build and release pilot APK
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Commit SHA in the private Android source repository
+        required: true
+        type: string
+  repository_dispatch:
+    types: [build-pilot]
+permissions:
+  contents: write
+concurrency:
+  group: squashscope-pilot-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require existing signing credentials and private source settings
+        env:
+          SOURCE_REPOSITORY: ${{ vars.PILOT_SOURCE_REPOSITORY }}
+          SOURCE_TOKEN: ${{ secrets.PILOT_SOURCE_READ_TOKEN }}
+          SIGNING_KEY: ${{ secrets.PILOT_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.PILOT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PILOT_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PILOT_KEY_PASSWORD }}
+          SOURCE_REF: ${{ inputs.source_ref || github.event.client_payload.source_ref }}
+        run: |
+          set -euo pipefail
+          for name in SOURCE_REPOSITORY SOURCE_TOKEN SIGNING_KEY STORE_PASSWORD KEY_ALIAS KEY_PASSWORD SOURCE_REF; do
+            if [[ -z "${!name}" ]]; then echo "Missing configuration: $name"; exit 1; fi
+          done
+          [[ "$SOURCE_REF" =~ ^[0-9a-fA-F]{40}$ ]] || { echo 'Source ref must be an exact commit SHA'; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.PILOT_SOURCE_REPOSITORY }}
+          ref: ${{ inputs.source_ref || github.event.client_payload.source_ref }}
+          token: ${{ secrets.PILOT_SOURCE_READ_TOKEN }}
+          path: android-source
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+      - name: Download last published APK for upgrade checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/previous"
+          gh release download --pattern SquashScope_Pilot.apk --dir "$RUNNER_TEMP/previous"
+      - name: Set pilot package and version from Android source and previous release
+        working-directory: android-source
+        run: |
+          set -euo pipefail
+          aapt="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          previous=$("$aapt" dump badging "$RUNNER_TEMP/previous/SquashScope_Pilot.apk" | sed -n '1p')
+          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$previous")
+          version_code=$(sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$previous")
+          [[ "$package" =~ ^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$ && "$version_code" =~ ^[0-9]+$ ]]
+          python3 - "$package" "$version_code" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path('app/build.gradle.kts')
+          s = p.read_text()
+          s, n = re.subn(r'applicationId\s*=\s*"[^"]+"', f'applicationId = "{sys.argv[1]}"', s)
+          assert n == 1
+          m = re.search(r'versionCode\s*=\s*(\d+)',s)
+          assert m
+          code = max(int(m[1]), int(sys.argv[2])+1)
+          s = re.sub(r'versionCode\s*=\s*\d+',f'versionCode = {code}',s,count=1)
+          p.write_text(s)
+          PY
+      - name: Test and build
+        working-directory: android-source
+        run: bash gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+      - name: Sign APK and check upgrade compatibility
+        env:
+          SIGNING_KEY: ${{ secrets.PILOT_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.PILOT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PILOT_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PILOT_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keyfile=$(mktemp "$RUNNER_TEMP/pilot-keystore.XXXXXX")
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$keyfile"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/zipalign" -P 16 -f 4 android-source/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" sign --ks "$keyfile" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$RUNNER_TEMP/SquashScope_Pilot.apk" "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" verify --verbose "$RUNNER_TEMP/SquashScope_Pilot.apk"
+          "$bt/apksigner" verify --print-certs "$RUNNER_TEMP/previous/SquashScope_Pilot.apk" | grep 'certificate SHA-256 digest:' > "$RUNNER_TEMP/old-cert"
+          "$bt/apksigner" verify --print-certs "$RUNNER_TEMP/SquashScope_Pilot.apk" | grep 'certificate SHA-256 digest:' > "$RUNNER_TEMP/new-cert"
+          diff -u "$RUNNER_TEMP/old-cert" "$RUNNER_TEMP/new-cert"
+          before=$("$bt/aapt" dump badging "$RUNNER_TEMP/previous/SquashScope_Pilot.apk" | sed -n '1p')
+          after=$("$bt/aapt" dump badging "$RUNNER_TEMP/SquashScope_Pilot.apk" | sed -n '1p')
+          python3 - "$before" "$after" <<'PY'
+          import os, re, sys
+          def parse(s):
+              return dict(re.findall(r"(\w+)='([^']*)'",s))
+          old,new=map(parse,sys.argv[1:])
+          assert old['name']==new['name'], 'Package mismatch'
+          assert int(new['versionCode'])>int(old['versionCode']), 'Version code must increase'
+          version=new['versionName']
+          assert re.fullmatch(r'\d+(\.\d+)+',version)
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write(f'PILOT_VERSION={version}\n')
+          PY
+      - name: Publish verified APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "v$PILOT_VERSION" "$RUNNER_TEMP/SquashScope_Pilot.apk" --target "$GITHUB_SHA" --title "SquashScope Pilot $PILOT_VERSION" --generate-notes
